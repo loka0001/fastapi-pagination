@@ -17,12 +17,13 @@ from functools import partial
 from typing import TYPE_CHECKING, Any, Generic, Literal, TypeAlias, TypeVar, TypeVarTuple, cast, overload
 
 from fastapi import HTTPException, status
-from sqlalchemy import func, select, text
+from sqlalchemy import func, select
 from sqlalchemy.engine import Connection
 from sqlalchemy.exc import InvalidRequestError
 from sqlalchemy.orm import Query, Session, aliased, scoped_session
 from sqlalchemy.sql import CompoundSelect, Select
 from sqlalchemy.sql.elements import ColumnElement, TextClause
+from sqlalchemy.sql.selectable import TextualSelect
 from sqlalchemy.sql.util import ColumnAdapter
 from typing_extensions import deprecated
 
@@ -117,7 +118,7 @@ UnwrapMode: TypeAlias = Literal[
 ]
 
 # to support both SQLAlchemy 2.0 and 2.1 version of Select[T1, T2, ...] and Select[tuple[T1, T2, ...]]
-Selectable: TypeAlias = "Select | TextClause | FromStatement | CompoundSelect"
+Selectable: TypeAlias = "Select | TextClause | TextualSelect | FromStatement | CompoundSelect"
 SelectableOrQuery: TypeAlias = "Selectable | Query[Any]"
 
 BindParams: TypeAlias = "Mapping[str, Any]"
@@ -155,7 +156,7 @@ def _prepare_query_for_cursor(query: Selectable) -> Selectable:
     return query
 
 
-_selectable_classes = (Select, TextClause, FromStatement, CompoundSelect)
+_selectable_classes = (Select, TextClause, TextualSelect, FromStatement, CompoundSelect)
 
 
 def _get_orm_entity(query: Select) -> type[Any] | None:
@@ -226,19 +227,27 @@ def create_count_query_from_text(query: str) -> str:
     return _create_count_query_from_text(query)
 
 
-def _paginate_from_statement(
-    query: FromStatement,
-    params: AnyParams,
-) -> FromStatement:
+def _replace_text(query: TextClause, new_text: str) -> TextClause:
+    # copy the clause instead of building a new one, a new one would not have its bound parameters
     query = query._generate()
-    query.element = create_paginate_query(cast("Selectable", query.element), params)
+    query.text = new_text
+
+    return query
+
+
+def _paginate_from_statement(
+    query: FromStatement | TextualSelect,
+    params: AnyParams,
+) -> FromStatement | TextualSelect:
+    query = query._generate()
+    query.element = cast(Any, create_paginate_query(cast("Selectable", query.element), params))
     return query
 
 
 def create_paginate_query(query: Selectable, params: AnyParams) -> Selectable:
     if isinstance(query, TextClause):
-        return text(_create_paginate_query_from_text(query.text, params))
-    if isinstance(query, FromStatement):
+        return _replace_text(query, _create_paginate_query_from_text(query.text, params))
+    if isinstance(query, (FromStatement, TextualSelect)):
         return _paginate_from_statement(query, params)
 
     return generic_query_apply_params(query, _unwrap_params(params))
@@ -246,8 +255,8 @@ def create_paginate_query(query: Selectable, params: AnyParams) -> Selectable:
 
 def create_count_query(query: Selectable, *, use_subquery: bool = True) -> Selectable:
     if isinstance(query, TextClause):
-        return text(_create_count_query_from_text(query.text))
-    if isinstance(query, FromStatement):
+        return _replace_text(query, _create_count_query_from_text(query.text))
+    if isinstance(query, (FromStatement, TextualSelect)):
         return create_count_query(cast("Selectable", query.element))
 
     query = query.order_by(None)
@@ -285,7 +294,7 @@ def _unwrap_items(
 ) -> _TSeq:
     # for raw queries we will use legacy mode by default
     # because we can't determine if we should unwrap or not
-    if isinstance(query, (TextClause, FromStatement)):  # noqa: SIM108
+    if isinstance(query, (TextClause, TextualSelect, FromStatement)):  # noqa: SIM108
         unwrap_mode = unwrap_mode or "legacy"
     else:
         unwrap_mode = unwrap_mode or "auto"
@@ -487,7 +496,7 @@ def _cursor_flow(
 
     query = _prepare_query_for_cursor(query)
 
-    if isinstance(query, TextClause):
+    if isinstance(query, (TextClause, TextualSelect)):
         raise ValueError("Cursor pagination cannot be used with raw SQL queries")  # noqa: TRY004
     if isinstance(query, FromStatement):
         raise ValueError("Cursor pagination cannot be used with FromStatement queries")  # noqa: TRY004

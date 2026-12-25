@@ -316,6 +316,52 @@ class TestSQLAlchemyRaw(_SQLAlchemyPaginateFuncMixin, BasePaginationTestSuite):
         return builder.build()
 
 
+class TestSQLAlchemyTextBindParams:
+    @pytest.fixture(scope="session")
+    def expected_ids(self, entities):
+        return sorted(entry.id for entry in entities if entry.id > 5)
+
+    @pytest.mark.parametrize(
+        "query",
+        [
+            lambda sa_user, stmt: stmt,
+            lambda sa_user, stmt: stmt.columns(sa_user.id, sa_user.name),
+            lambda sa_user, stmt: select(sa_user).from_statement(stmt),
+            lambda sa_user, stmt: select(sa_user).from_statement(stmt.columns(sa_user.id, sa_user.name)),
+        ],
+        ids=["text", "text-columns", "from-statement", "from-statement-columns"],
+    )
+    def test_values_bound_to_text_are_kept(self, sa_session, sa_user, expected_ids, query):
+        stmt = text("SELECT id, name FROM users WHERE id > :min_id ORDER BY id").bindparams(min_id=5)
+
+        with closing(sa_session()) as session, set_page(Page[Any]):
+            page = paginate(session, query(sa_user, stmt), params=Params(page=2, size=3))
+
+        assert page.total == len(expected_ids)
+        assert [item.id for item in page.items] == expected_ids[3:6]
+
+    def test_expanding_bind_param_is_kept(self, sa_session, sa_user, entities):
+        ids = sorted(entry.id for entry in entities)[:4]
+        stmt = text("SELECT id, name FROM users WHERE id IN :ids ORDER BY id").bindparams(
+            bindparam("ids", expanding=True),
+        )
+
+        with closing(sa_session()) as session, set_page(Page[Any]):
+            page = paginate(session, stmt, params=Params(page=1, size=3), bind_params={"ids": ids})
+
+        assert page.total == len(ids)
+        assert [item.id for item in page.items] == ids[:3]
+
+    def test_text_query_is_not_modified(self, sa_session):
+        sql = "SELECT id, name FROM users WHERE id > :min_id ORDER BY id"
+        stmt = text(sql).bindparams(min_id=5)
+
+        with closing(sa_session()) as session, set_page(Page[Any]):
+            paginate(session, stmt, params=Params(page=1, size=3))
+
+        assert stmt.text == sql
+
+
 class TestSQLAlchemyInlineCount:
     def test_inline_count_select_model(self, sa_session, sa_user, entities):
         with closing(sa_session()) as session, set_page(Page[UserOut]):
