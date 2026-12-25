@@ -1,12 +1,14 @@
 __all__ = ["apaginate"]
 
 from contextlib import suppress
-from copy import deepcopy
+from copy import copy
 from functools import partial
 from typing import Any, TypeVar, cast
 
 from piccolo.query import Select
+from piccolo.query.methods.raw import Raw
 from piccolo.query.methods.select import Count
+from piccolo.query.mixins import LockRowsDelegate
 from piccolo.table import Table
 
 from fastapi_pagination.bases import AbstractParams
@@ -20,30 +22,41 @@ from .utils import generic_query_apply_params
 TTable_co = TypeVar("TTable_co", bound=Table, covariant=True)
 
 
-# TODO: there should be a better way to copy query object
 def _copy_query(query: Select[TTable_co]) -> Select[TTable_co]:
     select_cls = type(query)
     q = select_cls(query.table)
 
+    # Copy only the delegates, they replace their clauses and never change them in place.
+    # A deep copy of a where clause is broken, piccolo compares its values with a sentinel object.
     for s in select_cls.__slots__:
         with suppress(AttributeError):
-            setattr(q, s, deepcopy(getattr(query, s)))
+            setattr(q, s, copy(getattr(query, s)))
 
     return q
 
 
+def _create_count_query(query: Select[TTable_co]) -> Select[TTable_co] | Raw:
+    if query.distinct_delegate._distinct.enabled or query.group_by_delegate._group_by:
+        # the number of returned rows is not the number of matched rows
+        subquery = _copy_query(query)
+        subquery.lock_rows_delegate = LockRowsDelegate()
+
+        return query.table.raw("SELECT COUNT(*) AS count FROM ({}) AS __count_query__", *subquery.querystrings)
+
+    # only the filters matter here, order by, row locks and callbacks of the original query must not be applied
+    count_query = query.table.select(Count())
+    count_query.as_of_delegate = copy(query.as_of_delegate)
+    count_query.where_delegate = copy(query.where_delegate)
+
+    return count_query
+
+
 @flow
 def _total_flow(query: Select[TTable_co]) -> TotalFlow:
-    # need another copy for count query
-    count_query = _copy_query(query)
-    count_query.columns_delegate.selected_columns = []
-    # reset order by to avoid errors in count query
-    count_query.order_by_delegate._order_by.order_by_items = []
+    rows = yield _create_count_query(query)
 
-    row = yield count_query.columns(Count()).first()
-
-    if row:
-        return cast(int, row["count"])
+    if rows:
+        return cast(int, rows[0]["count"])
 
     return None
 
